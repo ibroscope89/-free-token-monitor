@@ -1,0 +1,167 @@
+
+name: Free Token Monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/10 * * * *"
+
+concurrency:
+  group: token-monitor
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Restore alert history
+        uses: actions/checkout@v4
+
+      - name: Restore scanner memory
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache
+          key: token-watch-${{ github.run_id }}
+          restore-keys: |
+            token-watch-
+
+      - name: Scan Solana and BNB
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          python3 <<'PY'
+          import os, json, time, urllib.request, urllib.error
+
+          os.makedirs(".cache", exist_ok=True)
+          state_file = ".cache/seen.json"
+
+          try:
+              with open(state_file) as f:
+                  seen = json.load(f)
+          except:
+              seen = {}
+
+          def get_json(url):
+              req = urllib.request.Request(
+                  url, headers={"User-Agent": "FreeTokenMonitor/1.0"}
+              )
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return json.loads(r.read())
+
+          def telegram(message):
+              data = json.dumps({
+                  "chat_id": os.environ["TG_CHAT_ID"],
+                  "text": message,
+                  "disable_web_page_preview": True
+              }).encode()
+              req = urllib.request.Request(
+                  "https://api.telegram.org/bot" +
+                  os.environ["TG_BOT_TOKEN"] + "/sendMessage",
+                  data=data,
+                  headers={"Content-Type": "application/json"}
+              )
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return r.status == 200
+
+          try:
+              profiles = get_json(
+                  "https://api.dexscreener.com/token-profiles/latest/v1"
+              )
+              boosts = get_json(
+                  "https://api.dexscreener.com/token-boosts/latest/v1"
+              )
+
+              items = profiles + boosts
+              print("Feed entries:", len(items))
+
+              for chain in ["solana", "bsc"]:
+                  addresses = list(dict.fromkeys(
+                      x.get("tokenAddress") for x in items
+                      if x.get("chainId") == chain and x.get("tokenAddress")
+                  ))[:25]
+
+                  print(chain, "tokens:", len(addresses))
+                  if not addresses:
+                      continue
+
+                  url = (
+                      "https://api.dexscreener.com/tokens/v1/" +
+                      chain + "/" + ",".join(addresses)
+                  )
+
+                  pairs = get_json(url)
+                  print(chain, "pairs returned:", len(pairs))
+
+                  for p in pairs:
+                      if p.get("chainId") != chain:
+                          continue
+
+                      pair_id = p.get("pairAddress")
+                      if not pair_id or pair_id in seen:
+                          continue
+
+                      created = p.get("pairCreatedAt") or 0
+                      age = (time.time() * 1000 - created) / 60000
+
+                      if age < 0:
+                          continue
+
+                      if age > 15:
+                          seen[pair_id] = int(time.time())
+                          continue
+
+                      liquidity = float(
+                          (p.get("liquidity") or {}).get("usd") or 0
+                      )
+
+                      if liquidity < 3000:
+                          continue
+
+                      base = p.get("baseToken") or {}
+                      quote = p.get("quoteToken") or {}
+
+                      token = base if base.get("address") in addresses else quote
+
+                      volume = (p.get("volume") or {}).get("m5", 0)
+                      txns = (p.get("txns") or {}).get("m5") or {}
+
+                      message = (
+                          "NEW POOL CANDIDATE — " + chain.upper() + "\n\n"
+                          "Token: " + token.get("name", "Unknown") +
+                          " (" + token.get("symbol", "?") + ")\n"
+                          "Age: " + str(round(age, 1)) + " minutes\n"
+                          "Liquidity: $" + str(round(liquidity, 2)) + "\n"
+                          "5m volume: $" + str(volume) + "\n"
+                          "5m buys: " + str(txns.get("buys", "N/A")) + "\n"
+                          "5m sells: " + str(txns.get("sells", "N/A")) + "\n"
+                          "Token address: " + token.get("address", "Unknown") + "\n"
+                          "Pool: " + pair_id + "\n\n"
+                          "View: " + p.get("url", "Unavailable") + "\n\n"
+                          "Discovery only. Safety checks required."
+                      )
+
+                      if telegram(message):
+                          seen[pair_id] = int(time.time())
+                          print("Alert sent:", pair_id)
+
+              cutoff = int(time.time()) - 14 * 86400
+              seen = {k: v for k, v in seen.items() if v > cutoff}
+
+          except Exception as e:
+              print("SCAN ERROR:", str(e))
+              raise
+
+          with open(state_file, "w") as f:
+              json.dump(seen, f)
+
+          print("Scan completed.")
+          PY
+
+      - name: Save scanner memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache
+          key: token-watch-${{ github.run_id }}
