@@ -1,4 +1,5 @@
 
+
 name: Free Token Monitor
 
 on:
@@ -44,6 +45,8 @@ jobs:
           import json
           import time
           import urllib.request
+          import urllib.error
+          from datetime import datetime, timezone
 
           os.makedirs(".cache", exist_ok=True)
           state_file = ".cache/seen.json"
@@ -51,16 +54,25 @@ jobs:
           try:
               with open(state_file) as f:
                   seen = json.load(f)
-          except:
+          except Exception:
               seen = {}
 
           def get_json(url):
               request = urllib.request.Request(
                   url,
-                  headers={"User-Agent": "FreeTokenMonitor/1.0"}
+                  headers={
+                      "User-Agent": "FreeTokenMonitor/1.0",
+                      "Accept": "application/json"
+                  }
               )
-              with urllib.request.urlopen(request, timeout=30) as r:
-                  return json.loads(r.read())
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as r:
+                          return json.loads(r.read())
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      time.sleep(3 * (attempt + 1))
 
           def send_telegram(message):
               data = json.dumps({
@@ -69,35 +81,148 @@ jobs:
                   "disable_web_page_preview": True
               }).encode()
 
+              token = os.environ["TG_BOT_TOKEN"].strip()
+              url = "https://api.telegram.org/bot" + token + "/sendMessage"
+
               request = urllib.request.Request(
-                  "https://api.telegram.org/bot"
-                  + os.environ["TG_BOT_TOKEN"]
-                  + "/sendMessage",
+                  url,
                   data=data,
                   headers={"Content-Type": "application/json"}
               )
 
-              with urllib.request.urlopen(request, timeout=30) as r:
-                  result = json.loads(r.read())
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as r:
+                      result = json.loads(r.read())
+                  return bool(result.get("ok"))
+              except Exception as e:
+                  print("Telegram delivery failed:", str(e))
+                  return False
 
-              if not result.get("ok"):
-                  raise RuntimeError("Telegram rejected the message")
+          def number(value):
+              try:
+                  return float(value or 0)
+              except (TypeError, ValueError):
+                  return 0.0
 
-          print("Starting token monitor")
+          def alert_pool(chain, pool_address, token_address, name,
+                         symbol, age, liquidity, volume, buys, sells, url):
+              key = chain + "_" + pool_address
 
-          profiles = get_json(
-              "https://api.dexscreener.com/token-profiles/latest/v1"
-          )
+              if key in seen:
+                  return
 
-          boosts = get_json(
-              "https://api.dexscreener.com/token-boosts/latest/v1"
-          )
+              if age < 0 or age > 30 or liquidity < 3000:
+                  return
 
-          items = profiles + boosts
+              message = (
+                  "NEW POOL CANDIDATE — " + chain.upper() + "\n\n"
+                  "Token: " + str(name or "Unknown")
+                  + " (" + str(symbol or "?") + ")\n"
+                  "Age: " + str(round(age, 1)) + " minutes\n"
+                  "Liquidity: $" + str(round(liquidity, 2)) + "\n"
+                  "5m volume: $" + str(round(volume, 2)) + "\n"
+                  "5m buys: " + str(buys) + "\n"
+                  "5m sells: " + str(sells) + "\n"
+                  "Token address: " + str(token_address or "Unknown") + "\n"
+                  "Pool address: " + pool_address + "\n\n"
+                  "View pool: " + url + "\n\n"
+                  "Discovery only. Safety checks are required."
+              )
 
-          print("Feed entries:", len(items))
+              if send_telegram(message):
+                  seen[key] = int(time.time())
+                  print("Telegram alert sent:", chain, pool_address)
 
-          for chain in ["solana", "bsc"]:
+          def scan_gecko(chain):
+              url = (
+                  "https://api.geckoterminal.com/api/v2/networks/"
+                  + chain + "/new_pools?include=base_token,quote_token"
+              )
+
+              data = get_json(url)
+              pools = data.get("data", [])
+              included = data.get("included", [])
+
+              tokens = {
+                  item.get("id"): item.get("attributes", {})
+                  for item in included
+                  if item.get("type") == "token"
+              }
+
+              print(chain, "GeckoTerminal new pools:", len(pools))
+
+              for pool in pools:
+                  attr = pool.get("attributes", {})
+                  rel = pool.get("relationships", {})
+
+                  created = attr.get("pool_created_at")
+                  if not created:
+                      continue
+
+                  try:
+                      created_dt = datetime.fromisoformat(
+                          created.replace("Z", "+00:00")
+                      )
+                      age = (
+                          datetime.now(timezone.utc) - created_dt
+                      ).total_seconds() / 60
+                  except Exception:
+                      continue
+
+                  pool_address = attr.get("address")
+                  if not pool_address:
+                      pool_address = pool.get("id", "").split("_", 1)[-1]
+
+                  base_id = (
+                      rel.get("base_token", {}).get("data", {}).get("id")
+                  )
+                  quote_id = (
+                      rel.get("quote_token", {}).get("data", {}).get("id")
+                  )
+
+                  base = tokens.get(base_id, {})
+                  quote = tokens.get(quote_id, {})
+
+                  liquidity = number(attr.get("reserve_in_usd"))
+                  volume = number(
+                      (attr.get("volume_usd") or {}).get("m5")
+                  )
+                  txns = attr.get("transactions") or {}
+                  m5 = txns.get("m5") or {}
+
+                  token_address = (
+                      base_id.split("_", 1)[-1]
+                      if base_id else "Unknown"
+                  )
+
+                  pool_url = (
+                      "https://www.geckoterminal.com/"
+                      + chain + "/pools/" + pool_address
+                  )
+
+                  alert_pool(
+                      chain,
+                      pool_address,
+                      token_address,
+                      base.get("name") or attr.get("name"),
+                      base.get("symbol"),
+                      age,
+                      liquidity,
+                      volume,
+                      m5.get("buys", 0),
+                      m5.get("sells", 0),
+                      pool_url
+                  )
+
+          def scan_dex(chain):
+              profiles = get_json(
+                  "https://api.dexscreener.com/token-profiles/latest/v1"
+              )
+              boosts = get_json(
+                  "https://api.dexscreener.com/token-boosts/latest/v1"
+              )
+
+              items = profiles + boosts
 
               addresses = list(dict.fromkeys(
                   item.get("tokenAddress")
@@ -106,10 +231,10 @@ jobs:
                   and item.get("tokenAddress")
               ))[:25]
 
-              print(chain, "tokens found:", len(addresses))
+              print(chain, "DEX Screener tokens:", len(addresses))
 
               if not addresses:
-                  continue
+                  return
 
               url = (
                   "https://api.dexscreener.com/tokens/v1/"
@@ -117,38 +242,21 @@ jobs:
               )
 
               pairs = get_json(url)
-
-              print(chain, "pairs returned:", len(pairs))
+              print(chain, "DEX Screener pairs:", len(pairs))
 
               for pair in pairs:
-
                   if pair.get("chainId") != chain:
                       continue
 
                   pair_address = pair.get("pairAddress")
-
-                  if not pair_address or pair_address in seen:
+                  if not pair_address:
                       continue
 
                   created = pair.get("pairCreatedAt") or 0
-
-                  age = (
-                      time.time() * 1000 - created
-                  ) / 60000
-
-                  if age < 0:
+                  if not created:
                       continue
 
-                  if age > 15:
-                      seen[pair_address] = int(time.time())
-                      continue
-
-                  liquidity = float(
-                      (pair.get("liquidity") or {}).get("usd") or 0
-                  )
-
-                  if liquidity < 3000:
-                      continue
+                  age = (time.time() * 1000 - created) / 60000
 
                   base = pair.get("baseToken") or {}
                   quote = pair.get("quoteToken") or {}
@@ -158,37 +266,44 @@ jobs:
                       else quote
                   )
 
-                  volume = (
-                      (pair.get("volume") or {}).get("m5", 0)
+                  liquidity = number(
+                      (pair.get("liquidity") or {}).get("usd")
                   )
-
-                  transactions = (
+                  volume = number(
+                      (pair.get("volume") or {}).get("m5")
+                  )
+                  txns = (
                       (pair.get("txns") or {}).get("m5") or {}
                   )
 
-                  message = (
-                      "NEW POOL CANDIDATE — " + chain.upper() + "\n\n"
-                      "Token: " + token.get("name", "Unknown")
-                      + " (" + token.get("symbol", "?") + ")\n"
-                      "Age: " + str(round(age, 1)) + " minutes\n"
-                      "Liquidity: $" + str(round(liquidity, 2)) + "\n"
-                      "5m volume: $" + str(volume) + "\n"
-                      "5m buys: " + str(transactions.get("buys", 0)) + "\n"
-                      "5m sells: " + str(transactions.get("sells", 0)) + "\n"
-                      "Token address: " + token.get("address", "Unknown") + "\n"
-                      "Pool address: " + pair_address + "\n\n"
-                      "View: " + pair.get("url", "Unavailable") + "\n\n"
-                      "Discovery only. Safety checks required."
+                  alert_pool(
+                      chain,
+                      pair_address,
+                      token.get("address"),
+                      token.get("name"),
+                      token.get("symbol"),
+                      age,
+                      liquidity,
+                      volume,
+                      txns.get("buys", 0),
+                      txns.get("sells", 0),
+                      pair.get("url", "Unavailable")
                   )
 
-                  send_telegram(message)
+          print("Starting improved token monitor")
 
-                  seen[pair_address] = int(time.time())
+          for chain in ["solana", "bsc"]:
+              try:
+                  scan_gecko(chain)
+              except Exception as e:
+                  print(chain, "GeckoTerminal error:", str(e))
 
-                  print("Telegram alert sent:", pair_address)
+              try:
+                  scan_dex(chain)
+              except Exception as e:
+                  print(chain, "DEX Screener error:", str(e))
 
           cutoff = int(time.time()) - 14 * 86400
-
           seen = {
               key: value
               for key, value in seen.items()
