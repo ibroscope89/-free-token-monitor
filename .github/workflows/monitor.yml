@@ -35,7 +35,7 @@ jobs:
           restore-keys: |
             token-memory-
 
-      - name: Scan Solana and BNB
+      - name: Scan and check token risks
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -45,44 +45,45 @@ jobs:
           import json
           import time
           import urllib.request
-          import urllib.error
+          import urllib.parse
           from datetime import datetime, timezone
 
           os.makedirs(".cache", exist_ok=True)
-          state_file = ".cache/seen.json"
 
-          try:
-              with open(state_file) as f:
-                  seen = json.load(f)
-          except Exception:
-              seen = {}
+          def load_state(path):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except Exception:
+                  return {}
 
-          def get_json(url):
+          seen = load_state(".cache/seen.json")
+          liquidity_history = load_state(".cache/liquidity.json")
+
+          def get_json(url, headers=None):
               request = urllib.request.Request(
                   url,
                   headers={
-                      "User-Agent": "FreeTokenMonitor/1.0",
-                      "Accept": "application/json"
+                      "User-Agent": "FreeTokenMonitor/2.0",
+                      "Accept": "application/json",
+                      **(headers or {})
                   }
               )
-              for attempt in range(3):
-                  try:
-                      with urllib.request.urlopen(request, timeout=30) as r:
-                          return json.loads(r.read())
-                  except Exception:
-                      if attempt == 2:
-                          raise
-                      time.sleep(3 * (attempt + 1))
+              with urllib.request.urlopen(request, timeout=25) as r:
+                  return json.loads(r.read())
 
           def send_telegram(message):
+              token = os.environ["TG_BOT_TOKEN"].strip()
+              url = (
+                  "https://api.telegram.org/bot"
+                  + token + "/sendMessage"
+              )
+
               data = json.dumps({
-                  "chat_id": os.environ["TG_CHAT_ID"],
+                  "chat_id": os.environ["TG_CHAT_ID"].strip(),
                   "text": message,
                   "disable_web_page_preview": True
               }).encode()
-
-              token = os.environ["TG_BOT_TOKEN"].strip()
-              url = "https://api.telegram.org/bot" + token + "/sendMessage"
 
               request = urllib.request.Request(
                   url,
@@ -91,11 +92,10 @@ jobs:
               )
 
               try:
-                  with urllib.request.urlopen(request, timeout=30) as r:
-                      result = json.loads(r.read())
-                  return bool(result.get("ok"))
+                  with urllib.request.urlopen(request, timeout=25) as r:
+                      return json.loads(r.read()).get("ok", False)
               except Exception as e:
-                  print("Telegram delivery failed:", str(e))
+                  print("Telegram delivery error:", str(e))
                   return False
 
           def number(value):
@@ -104,15 +104,166 @@ jobs:
               except (TypeError, ValueError):
                   return 0.0
 
+          def bsc_security(address, pair_address):
+              findings = []
+
+              params = urllib.parse.urlencode({
+                  "address": address,
+                  "chainID": 56,
+                  "pair": pair_address
+              })
+
+              try:
+                  data = get_json(
+                      "https://api.honeypot.is/v2/IsHoneypot?"
+                      + params
+                  )
+
+                  result = data.get("honeypotResult") or {}
+                  simulation = data.get("simulationResult") or {}
+
+                  if result.get("isHoneypot") is True:
+                      findings.append(
+                          "HONEYPOT DETECTED: "
+                          + str(result.get("honeypotReason", "Yes"))
+                      )
+                  elif result.get("isHoneypot") is False:
+                      findings.append("Honeypot simulation: Not detected")
+                  else:
+                      findings.append("Honeypot result: Unclear")
+
+                  if simulation:
+                      buy_tax = number(simulation.get("buyTax"))
+                      sell_tax = number(simulation.get("sellTax"))
+
+                      findings.append(
+                          "Simulated buy tax: " + str(round(buy_tax, 2)) + "%"
+                      )
+                      findings.append(
+                          "Simulated sell tax: " + str(round(sell_tax, 2)) + "%"
+                      )
+                  else:
+                      findings.append("Tax simulation: Unavailable")
+
+              except Exception as e:
+                  findings.append("Honeypot check unavailable: " + str(e)[:100])
+
+              # GoPlus is an additional independent check.
+              try:
+                  headers = {}
+                  goplus_token = os.environ.get("GOPLUS_TOKEN", "").strip()
+
+                  if goplus_token:
+                      headers["Authorization"] = "Bearer " + goplus_token
+
+                  url = (
+                      "https://api.gopluslabs.io/api/v1/token_security/56?"
+                      + urllib.parse.urlencode({
+                          "contract_addresses": address.lower()
+                      })
+                  )
+
+                  data = get_json(url, headers)
+                  result = data.get("result") or {}
+                  item = result.get(address.lower()) or {}
+
+                  if data.get("code") != 1 or not item:
+                      findings.append("GoPlus: No usable security result")
+                  else:
+                      flags = {
+                          "is_honeypot": "Honeypot flag",
+                          "cannot_buy": "Cannot buy",
+                          "cannot_sell_all": "Cannot sell all",
+                          "is_mintable": "Minting enabled",
+                          "hidden_owner": "Hidden owner",
+                          "can_take_back_ownership": "Owner can regain control",
+                          "owner_change_balance": "Owner can change balances",
+                          "transfer_pausable": "Transfers can be paused",
+                          "is_blacklisted": "Blacklist function"
+                      }
+
+                      flagged = [
+                          label for key, label in flags.items()
+                          if str(item.get(key, "0")) == "1"
+                      ]
+
+                      findings.append(
+                          "GoPlus flags: "
+                          + (", ".join(flagged) if flagged else "No listed flags")
+                      )
+
+                      findings.append(
+                          "GoPlus buy/sell tax: "
+                          + str(round(number(item.get("buy_tax")) * 100, 2))
+                          + "% / "
+                          + str(round(number(item.get("sell_tax")) * 100, 2))
+                          + "%"
+                      )
+
+              except Exception as e:
+                  findings.append("GoPlus unavailable: " + str(e)[:100])
+
+              return findings
+
+          def solana_security(address):
+              findings = []
+
+              try:
+                  data = get_json(
+                      "https://api.rugcheck.xyz/v1/tokens/"
+                      + urllib.parse.quote(address, safe="")
+                      + "/report/summary"
+                  )
+
+                  score = data.get("score_normalised")
+                  if score is not None:
+                      findings.append("RugCheck normalized score: " + str(score))
+
+                  risks = data.get("risks") or []
+
+                  if risks:
+                      for risk in risks[:5]:
+                          if isinstance(risk, dict):
+                              findings.append(
+                                  "RugCheck risk: "
+                                  + str(risk.get("name", "Unspecified"))
+                                  + " — "
+                                  + str(risk.get("description", ""))[:130]
+                              )
+                  else:
+                      findings.append("RugCheck: No listed risk flags")
+
+                  locked = data.get("lpLockedPct")
+                  if locked is not None:
+                      findings.append(
+                          "Reported LP locked: "
+                          + str(round(number(locked), 2)) + "%"
+                      )
+
+              except Exception as e:
+                  findings.append("RugCheck unavailable: " + str(e)[:100])
+
+              return findings
+
+          def check_security(chain, token_address, pool_address):
+              if chain == "bsc":
+                  return bsc_security(token_address, pool_address)
+              return solana_security(token_address)
+
           def alert_pool(chain, pool_address, token_address, name,
                          symbol, age, liquidity, volume, buys, sells, url):
+
               key = chain + "_" + pool_address
+
+              if age < 0 or age > 30 or liquidity < 3000:
+                  return
 
               if key in seen:
                   return
 
-              if age < 0 or age > 30 or liquidity < 3000:
-                  return
+              security = check_security(
+                  chain, token_address, pool_address
+              )
 
               message = (
                   "NEW POOL CANDIDATE — " + chain.upper() + "\n\n"
@@ -123,15 +274,86 @@ jobs:
                   "5m volume: $" + str(round(volume, 2)) + "\n"
                   "5m buys: " + str(buys) + "\n"
                   "5m sells: " + str(sells) + "\n"
-                  "Token address: " + str(token_address or "Unknown") + "\n"
+                  "Token address: " + str(token_address) + "\n"
                   "Pool address: " + pool_address + "\n\n"
-                  "View pool: " + url + "\n\n"
-                  "Discovery only. Safety checks are required."
+                  "SECURITY SCREENING:\n"
+                  + "\n".join(security)
+                  + "\n\nView pool: " + url
+                  + "\n\nA clean result is NOT proof of safety."
+                  + "\nDiscovery only. Verify independently."
               )
 
               if send_telegram(message):
                   seen[key] = int(time.time())
                   print("Telegram alert sent:", chain, pool_address)
+
+          def track_liquidity(chain, pool_address, liquidity, url):
+              key = chain + "_" + pool_address
+              previous = number(liquidity_history.get(key))
+
+              if previous > 0 and liquidity < previous * 0.65:
+                  drop = (1 - liquidity / previous) * 100
+
+                  message = (
+                      "LIQUIDITY DROP WARNING — " + chain.upper() + "\n\n"
+                      "Pool: " + pool_address + "\n"
+                      "Previous liquidity: $" + str(round(previous, 2)) + "\n"
+                      "Current liquidity: $" + str(round(liquidity, 2)) + "\n"
+                      "Drop: " + str(round(drop, 1)) + "%\n\n"
+                      "View: " + url
+                  )
+
+                  if send_telegram(message):
+                      print("Liquidity drop alert:", pool_address)
+
+              if liquidity > 0:
+                  liquidity_history[key] = liquidity
+
+          def process_pair(chain, pair, token_addresses=None):
+              if pair.get("chainId") != chain:
+                  return
+
+              pair_address = pair.get("pairAddress")
+              if not pair_address:
+                  return
+
+              base = pair.get("baseToken") or {}
+              quote = pair.get("quoteToken") or {}
+
+              if token_addresses is None:
+                  token = base
+              else:
+                  token = (
+                      base if base.get("address") in token_addresses
+                      else quote
+                  )
+
+              token_address = token.get("address")
+              if not token_address:
+                  return
+
+              created = pair.get("pairCreatedAt") or 0
+              age = (time.time() * 1000 - created) / 60000 if created else 999999
+
+              liquidity = number(
+                  (pair.get("liquidity") or {}).get("usd")
+              )
+              volume = number(
+                  (pair.get("volume") or {}).get("m5")
+              )
+              txns = (pair.get("txns") or {}).get("m5") or {}
+              url = pair.get("url", "Unavailable")
+
+              track_liquidity(
+                  chain, pair_address, liquidity, url
+              )
+
+              alert_pool(
+                  chain, pair_address, token_address,
+                  token.get("name"), token.get("symbol"),
+                  age, liquidity, volume,
+                  txns.get("buys", 0), txns.get("sells", 0), url
+              )
 
           def scan_gecko(chain):
               url = (
@@ -176,12 +398,14 @@ jobs:
                   base_id = (
                       rel.get("base_token", {}).get("data", {}).get("id")
                   )
-                  quote_id = (
-                      rel.get("quote_token", {}).get("data", {}).get("id")
+                  base = tokens.get(base_id, {})
+                  token_address = (
+                      base_id.split("_", 1)[-1]
+                      if base_id else None
                   )
 
-                  base = tokens.get(base_id, {})
-                  quote = tokens.get(quote_id, {})
+                  if not token_address or not pool_address:
+                      continue
 
                   liquidity = number(attr.get("reserve_in_usd"))
                   volume = number(
@@ -190,28 +414,20 @@ jobs:
                   txns = attr.get("transactions") or {}
                   m5 = txns.get("m5") or {}
 
-                  token_address = (
-                      base_id.split("_", 1)[-1]
-                      if base_id else "Unknown"
-                  )
-
                   pool_url = (
                       "https://www.geckoterminal.com/"
                       + chain + "/pools/" + pool_address
                   )
 
+                  track_liquidity(
+                      chain, pool_address, liquidity, pool_url
+                  )
+
                   alert_pool(
-                      chain,
-                      pool_address,
-                      token_address,
+                      chain, pool_address, token_address,
                       base.get("name") or attr.get("name"),
-                      base.get("symbol"),
-                      age,
-                      liquidity,
-                      volume,
-                      m5.get("buys", 0),
-                      m5.get("sells", 0),
-                      pool_url
+                      base.get("symbol"), age, liquidity, volume,
+                      m5.get("buys", 0), m5.get("sells", 0), pool_url
                   )
 
           def scan_dex(chain):
@@ -245,52 +461,9 @@ jobs:
               print(chain, "DEX Screener pairs:", len(pairs))
 
               for pair in pairs:
-                  if pair.get("chainId") != chain:
-                      continue
+                  process_pair(chain, pair, addresses)
 
-                  pair_address = pair.get("pairAddress")
-                  if not pair_address:
-                      continue
-
-                  created = pair.get("pairCreatedAt") or 0
-                  if not created:
-                      continue
-
-                  age = (time.time() * 1000 - created) / 60000
-
-                  base = pair.get("baseToken") or {}
-                  quote = pair.get("quoteToken") or {}
-
-                  token = (
-                      base if base.get("address") in addresses
-                      else quote
-                  )
-
-                  liquidity = number(
-                      (pair.get("liquidity") or {}).get("usd")
-                  )
-                  volume = number(
-                      (pair.get("volume") or {}).get("m5")
-                  )
-                  txns = (
-                      (pair.get("txns") or {}).get("m5") or {}
-                  )
-
-                  alert_pool(
-                      chain,
-                      pair_address,
-                      token.get("address"),
-                      token.get("name"),
-                      token.get("symbol"),
-                      age,
-                      liquidity,
-                      volume,
-                      txns.get("buys", 0),
-                      txns.get("sells", 0),
-                      pair.get("url", "Unavailable")
-                  )
-
-          print("Starting improved token monitor")
+          print("Starting security-enabled token monitor")
 
           for chain in ["solana", "bsc"]:
               try:
@@ -305,15 +478,17 @@ jobs:
 
           cutoff = int(time.time()) - 14 * 86400
           seen = {
-              key: value
-              for key, value in seen.items()
+              key: value for key, value in seen.items()
               if value > cutoff
           }
 
-          with open(state_file, "w") as f:
+          with open(".cache/seen.json", "w") as f:
               json.dump(seen, f)
 
-          print("Monitoring scan completed")
+          with open(".cache/liquidity.json", "w") as f:
+              json.dump(liquidity_history, f)
+
+          print("Security-enabled monitoring scan completed")
           PY
 
       - name: Save scanner memory
