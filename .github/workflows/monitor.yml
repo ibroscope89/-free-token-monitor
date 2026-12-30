@@ -1,5 +1,6 @@
 
 
+
 name: Free Token Monitor
 
 on:
@@ -35,7 +36,7 @@ jobs:
           restore-keys: |
             token-memory-
 
-      - name: Scan and check token risks
+      - name: Scan tokens and screen risks
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -50,34 +51,43 @@ jobs:
 
           os.makedirs(".cache", exist_ok=True)
 
-          def load_state(path):
+          def load(path):
               try:
                   with open(path) as f:
                       return json.load(f)
               except Exception:
                   return {}
 
-          seen = load_state(".cache/seen.json")
-          liquidity_history = load_state(".cache/liquidity.json")
+          seen = load(".cache/seen.json")
+          liquidity_history = load(".cache/liquidity.json")
 
           def get_json(url, headers=None):
               request = urllib.request.Request(
                   url,
                   headers={
-                      "User-Agent": "FreeTokenMonitor/2.0",
+                      "User-Agent": "FreeTokenMonitor/3.0",
                       "Accept": "application/json",
                       **(headers or {})
                   }
               )
-              with urllib.request.urlopen(request, timeout=25) as r:
-                  return json.loads(r.read())
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=25) as r:
+                          return json.loads(r.read())
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      time.sleep(3 * (attempt + 1))
+
+          def number(value):
+              try:
+                  return float(value or 0)
+              except (TypeError, ValueError):
+                  return 0.0
 
           def send_telegram(message):
               token = os.environ["TG_BOT_TOKEN"].strip()
-              url = (
-                  "https://api.telegram.org/bot"
-                  + token + "/sendMessage"
-              )
+              url = "https://api.telegram.org/bot" + token + "/sendMessage"
 
               data = json.dumps({
                   "chat_id": os.environ["TG_CHAT_ID"].strip(),
@@ -95,66 +105,89 @@ jobs:
                   with urllib.request.urlopen(request, timeout=25) as r:
                       return json.loads(r.read()).get("ok", False)
               except Exception as e:
-                  print("Telegram delivery error:", str(e))
+                  print("Telegram error:", str(e))
                   return False
 
-          def number(value):
+          def dex_token_data(chain, address, pool_address):
               try:
-                  return float(value or 0)
-              except (TypeError, ValueError):
-                  return 0.0
+                  url = (
+                      "https://api.dexscreener.com/token-pairs/v1/"
+                      + chain + "/" + urllib.parse.quote(address, safe="")
+                  )
+                  pairs = get_json(url)
 
-          def bsc_security(address, pair_address):
+                  if not isinstance(pairs, list) or not pairs:
+                      return {}
+
+                  matching = [
+                      p for p in pairs
+                      if p.get("pairAddress", "").lower()
+                      == pool_address.lower()
+                  ]
+
+                  if matching:
+                      return matching[0]
+
+                  return max(
+                      pairs,
+                      key=lambda p: number(
+                          (p.get("liquidity") or {}).get("usd")
+                      )
+                  )
+              except Exception as e:
+                  print("DEX metadata unavailable:", str(e))
+                  return {}
+
+          def bsc_checks(address, pool_address):
               findings = []
+              warnings = 0
+              critical = False
 
               params = urllib.parse.urlencode({
                   "address": address,
                   "chainID": 56,
-                  "pair": pair_address
+                  "pair": pool_address
               })
 
               try:
                   data = get_json(
-                      "https://api.honeypot.is/v2/IsHoneypot?"
-                      + params
+                      "https://api.honeypot.is/v2/IsHoneypot?" + params
                   )
 
                   result = data.get("honeypotResult") or {}
                   simulation = data.get("simulationResult") or {}
 
                   if result.get("isHoneypot") is True:
-                      findings.append(
-                          "HONEYPOT DETECTED: "
-                          + str(result.get("honeypotReason", "Yes"))
-                      )
+                      findings.append("HONEYPOT DETECTED")
+                      critical = True
                   elif result.get("isHoneypot") is False:
-                      findings.append("Honeypot simulation: Not detected")
+                      findings.append("Honeypot: Not detected")
                   else:
-                      findings.append("Honeypot result: Unclear")
+                      findings.append("Honeypot: UNKNOWN")
 
                   if simulation:
                       buy_tax = number(simulation.get("buyTax"))
                       sell_tax = number(simulation.get("sellTax"))
 
                       findings.append(
-                          "Simulated buy tax: " + str(round(buy_tax, 2)) + "%"
+                          "Simulated buy/sell tax: "
+                          + str(round(buy_tax, 2)) + "% / "
+                          + str(round(sell_tax, 2)) + "%"
                       )
-                      findings.append(
-                          "Simulated sell tax: " + str(round(sell_tax, 2)) + "%"
-                      )
+
+                      if buy_tax > 10 or sell_tax > 10:
+                          warnings += 1
                   else:
-                      findings.append("Tax simulation: Unavailable")
+                      findings.append("Tax simulation: UNKNOWN")
 
               except Exception as e:
-                  findings.append("Honeypot check unavailable: " + str(e)[:100])
+                  findings.append("Honeypot check unavailable")
 
-              # GoPlus is an additional independent check.
               try:
                   headers = {}
-                  goplus_token = os.environ.get("GOPLUS_TOKEN", "").strip()
-
-                  if goplus_token:
-                      headers["Authorization"] = "Bearer " + goplus_token
+                  access_token = os.environ.get("GOPLUS_TOKEN", "").strip()
+                  if access_token:
+                      headers["Authorization"] = "Bearer " + access_token
 
                   url = (
                       "https://api.gopluslabs.io/api/v1/token_security/56?"
@@ -168,7 +201,7 @@ jobs:
                   item = result.get(address.lower()) or {}
 
                   if data.get("code") != 1 or not item:
-                      findings.append("GoPlus: No usable security result")
+                      findings.append("GoPlus: UNKNOWN")
                   else:
                       flags = {
                           "is_honeypot": "Honeypot flag",
@@ -176,10 +209,11 @@ jobs:
                           "cannot_sell_all": "Cannot sell all",
                           "is_mintable": "Minting enabled",
                           "hidden_owner": "Hidden owner",
-                          "can_take_back_ownership": "Owner can regain control",
+                          "can_take_back_ownership": "Ownership can be reclaimed",
                           "owner_change_balance": "Owner can change balances",
                           "transfer_pausable": "Transfers can be paused",
-                          "is_blacklisted": "Blacklist function"
+                          "is_blacklisted": "Blacklist function",
+                          "slippage_modifiable": "Tax can be modified"
                       }
 
                       flagged = [
@@ -187,10 +221,36 @@ jobs:
                           if str(item.get(key, "0")) == "1"
                       ]
 
-                      findings.append(
-                          "GoPlus flags: "
-                          + (", ".join(flagged) if flagged else "No listed flags")
-                      )
+                      if flagged:
+                          findings.append("GoPlus flags: " + ", ".join(flagged))
+                          warnings += len(flagged)
+
+                          if (
+                              "Honeypot flag" in flagged
+                              or "Cannot sell all" in flagged
+                              or "Cannot buy" in flagged
+                          ):
+                              critical = True
+                      else:
+                          findings.append("GoPlus flags: None reported")
+
+                      holders = item.get("holders")
+                      if isinstance(holders, list) and holders:
+                          top10 = sum(
+                              number(h.get("percent"))
+                              for h in holders[:10]
+                          ) * 100
+
+                          findings.append(
+                              "Top 10 holder concentration: "
+                              + str(round(top10, 2)) + "%"
+                          )
+
+                          if top10 > 30:
+                              findings.append("WARNING: Top 10 exceed 30%")
+                              warnings += 1
+                      else:
+                          findings.append("Top 10 holders: UNKNOWN")
 
                       findings.append(
                           "GoPlus buy/sell tax: "
@@ -201,69 +261,269 @@ jobs:
                       )
 
               except Exception as e:
-                  findings.append("GoPlus unavailable: " + str(e)[:100])
+                  findings.append("GoPlus unavailable: " + str(e)[:90])
 
-              return findings
+              return findings, warnings, critical
 
-          def solana_security(address):
+          def solana_checks(address):
               findings = []
+              warnings = 0
+              critical = False
 
               try:
-                  data = get_json(
+                  url = (
                       "https://api.rugcheck.xyz/v1/tokens/"
                       + urllib.parse.quote(address, safe="")
-                      + "/report/summary"
+                      + "/report"
                   )
+
+                  data = get_json(url)
 
                   score = data.get("score_normalised")
                   if score is not None:
-                      findings.append("RugCheck normalized score: " + str(score))
-
-                  risks = data.get("risks") or []
-
-                  if risks:
-                      for risk in risks[:5]:
-                          if isinstance(risk, dict):
-                              findings.append(
-                                  "RugCheck risk: "
-                                  + str(risk.get("name", "Unspecified"))
-                                  + " — "
-                                  + str(risk.get("description", ""))[:130]
-                              )
-                  else:
-                      findings.append("RugCheck: No listed risk flags")
-
-                  locked = data.get("lpLockedPct")
-                  if locked is not None:
                       findings.append(
-                          "Reported LP locked: "
-                          + str(round(number(locked), 2)) + "%"
+                          "RugCheck normalized score: " + str(score) + "/100"
+                      )
+                      if number(score) > 40:
+                          warnings += 2
+                      elif number(score) >= 21:
+                          warnings += 1
+                  else:
+                      findings.append("RugCheck score: UNKNOWN")
+
+                  token_info = data.get("token") or {}
+
+                  if token_info.get("mintAuthority"):
+                      findings.append("WARNING: Mint authority exists")
+                      warnings += 1
+                  else:
+                      findings.append("Mint authority: None reported")
+
+                  if token_info.get("freezeAuthority"):
+                      findings.append("WARNING: Freeze authority exists")
+                      warnings += 1
+                  else:
+                      findings.append("Freeze authority: None reported")
+
+                  holders = data.get("topHolders")
+                  if isinstance(holders, list) and holders:
+                      top10 = sum(
+                          number(h.get("pct"))
+                          for h in holders[:10]
                       )
 
+                      findings.append(
+                          "Top 10 holder concentration: "
+                          + str(round(top10, 2)) + "%"
+                      )
+
+                      if top10 > 30:
+                          findings.append("WARNING: Top 10 exceed 30%")
+                          warnings += 1
+                  else:
+                      findings.append("Top 10 holders: UNKNOWN")
+
+                  risks = data.get("risks") or []
+                  for risk in risks[:5]:
+                      if isinstance(risk, dict):
+                          level = str(risk.get("level", "unknown")).upper()
+                          findings.append(
+                              "RugCheck " + level + ": "
+                              + str(risk.get("name", "Risk"))[:90]
+                          )
+                          if level in ("DANGER", "WARN"):
+                              warnings += 1
+
+                  markets = data.get("markets") or []
+                  locked_values = []
+
+                  for market in markets:
+                      lp = market.get("lp") or {}
+                      if lp.get("lpLockedPct") is not None:
+                          locked_values.append(number(lp["lpLockedPct"]))
+
+                  if locked_values:
+                      findings.append(
+                          "Reported LP lock (market data): "
+                          + str(round(max(locked_values), 2)) + "%"
+                      )
+                  else:
+                      findings.append("LP lock percentage: UNKNOWN")
+
+                  if number(score) > 70:
+                      critical = True
+
               except Exception as e:
-                  findings.append("RugCheck unavailable: " + str(e)[:100])
+                  findings.append("RugCheck unavailable: " + str(e)[:90])
 
-              return findings
+              return findings, warnings, critical
 
-          def check_security(chain, token_address, pool_address):
-              if chain == "bsc":
-                  return bsc_security(token_address, pool_address)
-              return solana_security(token_address)
+          def market_checks(pair, age):
+              findings = []
+              warnings = 0
 
-          def alert_pool(chain, pool_address, token_address, name,
-                         symbol, age, liquidity, volume, buys, sells, url):
+              market_cap = number(pair.get("marketCap"))
+              fdv = number(pair.get("fdv"))
+              volume = pair.get("volume") or {}
+              txns = pair.get("txns") or {}
+              liquidity = number((pair.get("liquidity") or {}).get("usd"))
 
-              key = chain + "_" + pool_address
+              if market_cap > 0:
+                  cap = market_cap
+                  cap_label = "Market cap"
+              elif fdv > 0:
+                  cap = fdv
+                  cap_label = "FDV estimate"
+              else:
+                  cap = 0
+                  cap_label = "Market cap/FDV"
 
-              if age < 0 or age > 30 or liquidity < 3000:
-                  return
+              if cap > 0:
+                  findings.append(
+                      cap_label + ": $" + str(round(cap, 2))
+                  )
+              else:
+                  findings.append("Market cap: UNKNOWN")
+
+              h24_volume = number(volume.get("h24"))
+
+              if cap > 0 and h24_volume > 0:
+                  ratio = h24_volume / cap * 100
+                  findings.append(
+                      "24h volume / cap: " + str(round(ratio, 2)) + "%"
+                  )
+
+                  if age >= 1440 and ratio < 1:
+                      findings.append("WARNING: Very low 24h volume relative to cap")
+                      warnings += 1
+              else:
+                  findings.append("24h volume/cap ratio: UNKNOWN or immature")
+
+              m5 = txns.get("m5") or {}
+              h1 = txns.get("h1") or {}
+
+              buys5 = number(m5.get("buys"))
+              sells5 = number(m5.get("sells"))
+              buys1 = number(h1.get("buys"))
+              sells1 = number(h1.get("sells"))
+
+              findings.append(
+                  "5m buys/sells: "
+                  + str(int(buys5)) + "/" + str(int(sells5))
+              )
+
+              if buys5 + sells5 > 0 and sells5 > buys5:
+                  findings.append("WARNING: More sellers than buyers in 5m")
+                  warnings += 1
+
+              if buys1 + sells1 > 0:
+                  findings.append(
+                      "1h buys/sells: "
+                      + str(int(buys1)) + "/" + str(int(sells1))
+                  )
+
+                  if sells1 > buys1:
+                      findings.append("WARNING: More sellers than buyers in 1h")
+                      warnings += 1
+
+              if cap > 0 and liquidity > 0:
+                  liquidity_ratio = liquidity / cap * 100
+                  findings.append(
+                      "Liquidity / cap: "
+                      + str(round(liquidity_ratio, 2)) + "%"
+                  )
+
+                  if liquidity_ratio < 5:
+                      findings.append("WARNING: Low liquidity relative to cap")
+                      warnings += 1
+              else:
+                  findings.append("Liquidity/cap ratio: UNKNOWN")
+
+              info = pair.get("info") or {}
+              websites = info.get("websites") or []
+              socials = info.get("socials") or []
+
+              has_website = any(
+                  isinstance(x, dict) and x.get("url")
+                  for x in websites
+              )
+              has_social = any(
+                  isinstance(x, dict) and
+                  (x.get("url") or x.get("handle"))
+                  for x in socials
+              )
+
+              findings.append(
+                  "Website: " + ("Found" if has_website else "Not found")
+              )
+              findings.append(
+                  "Social media: " + ("Found" if has_social else "Not found")
+              )
+
+              if not has_website:
+                  warnings += 1
+              if not has_social:
+                  warnings += 1
+
+              if not has_website and not has_social:
+                  findings.append("WARNING: No website or social links found")
+
+              return findings, warnings
+
+          def track_liquidity(chain, pool, liquidity):
+              key = chain + "_" + pool
+              previous = number(liquidity_history.get(key))
+
+              warning = None
+
+              if previous > 0 and liquidity > 0:
+                  drop = (1 - liquidity / previous) * 100
+
+                  if drop >= 35:
+                      warning = (
+                          "LIQUIDITY DROP WARNING — " + chain.upper()
+                          + "\nPool: " + pool
+                          + "\nPrevious: $" + str(round(previous, 2))
+                          + "\nCurrent: $" + str(round(liquidity, 2))
+                          + "\nDrop: " + str(round(drop, 1)) + "%"
+                      )
+
+              if liquidity > 0:
+                  liquidity_history[key] = liquidity
+
+              return warning
+
+          def screen_candidate(chain, pool, token, name, symbol,
+                              age, liquidity, volume5, buys, sells,
+                              pool_url, pair):
+
+              key = chain + "_" + pool
 
               if key in seen:
                   return
 
-              security = check_security(
-                  chain, token_address, pool_address
-              )
+              if age < 0 or age > 30 or liquidity < 3000:
+                  return
+
+              if chain == "bsc":
+                  security, security_warnings, critical = bsc_checks(
+                      token, pool
+                  )
+              else:
+                  security, security_warnings, critical = solana_checks(token)
+
+              market, market_warnings = market_checks(pair, age)
+
+              warnings = security_warnings + market_warnings
+
+              if critical:
+                  status = "HIGH RISK — CRITICAL FLAG"
+              elif warnings >= 3:
+                  status = "HIGH RISK — MULTIPLE WARNINGS"
+              elif warnings >= 1:
+                  status = "CAUTION — INVESTIGATE"
+              else:
+                  status = "PRELIMINARY SCREEN — NO FLAGS REPORTED"
 
               message = (
                   "NEW POOL CANDIDATE — " + chain.upper() + "\n\n"
@@ -271,91 +531,37 @@ jobs:
                   + " (" + str(symbol or "?") + ")\n"
                   "Age: " + str(round(age, 1)) + " minutes\n"
                   "Liquidity: $" + str(round(liquidity, 2)) + "\n"
-                  "5m volume: $" + str(round(volume, 2)) + "\n"
-                  "5m buys: " + str(buys) + "\n"
-                  "5m sells: " + str(sells) + "\n"
-                  "Token address: " + str(token_address) + "\n"
-                  "Pool address: " + pool_address + "\n\n"
-                  "SECURITY SCREENING:\n"
+                  "5m volume: $" + str(round(volume5, 2)) + "\n"
+                  "5m buys/sells: " + str(buys) + "/" + str(sells) + "\n"
+                  "Token address: " + token + "\n"
+                  "Pool address: " + pool + "\n\n"
+                  "MARKET SCREENING:\n"
+                  + "\n".join(market)
+                  + "\n\nSECURITY SCREENING:\n"
                   + "\n".join(security)
-                  + "\n\nView pool: " + url
-                  + "\n\nA clean result is NOT proof of safety."
-                  + "\nDiscovery only. Verify independently."
+                  + "\n\nFINAL CLASSIFICATION:\n"
+                  + status
+                  + "\nWarnings counted: " + str(warnings)
+                  + "\n\nView pool: " + pool_url
+                  + "\n\nScreening is not proof of safety or a buy signal."
               )
 
               if send_telegram(message):
                   seen[key] = int(time.time())
-                  print("Telegram alert sent:", chain, pool_address)
+                  print("Alert sent:", chain, pool)
 
-          def track_liquidity(chain, pool_address, liquidity, url):
-              key = chain + "_" + pool_address
-              previous = number(liquidity_history.get(key))
+          def choose_token(base, quote):
+              quote_symbols = {
+                  "WBNB", "BNB", "USDT", "USDC", "BUSD",
+                  "WETH", "ETH", "WFTM", "SOL", "WSOL"
+              }
 
-              if previous > 0 and liquidity < previous * 0.65:
-                  drop = (1 - liquidity / previous) * 100
+              if str(base.get("symbol", "")).upper() in quote_symbols:
+                  return quote
 
-                  message = (
-                      "LIQUIDITY DROP WARNING — " + chain.upper() + "\n\n"
-                      "Pool: " + pool_address + "\n"
-                      "Previous liquidity: $" + str(round(previous, 2)) + "\n"
-                      "Current liquidity: $" + str(round(liquidity, 2)) + "\n"
-                      "Drop: " + str(round(drop, 1)) + "%\n\n"
-                      "View: " + url
-                  )
+              return base
 
-                  if send_telegram(message):
-                      print("Liquidity drop alert:", pool_address)
-
-              if liquidity > 0:
-                  liquidity_history[key] = liquidity
-
-          def process_pair(chain, pair, token_addresses=None):
-              if pair.get("chainId") != chain:
-                  return
-
-              pair_address = pair.get("pairAddress")
-              if not pair_address:
-                  return
-
-              base = pair.get("baseToken") or {}
-              quote = pair.get("quoteToken") or {}
-
-              if token_addresses is None:
-                  token = base
-              else:
-                  token = (
-                      base if base.get("address") in token_addresses
-                      else quote
-                  )
-
-              token_address = token.get("address")
-              if not token_address:
-                  return
-
-              created = pair.get("pairCreatedAt") or 0
-              age = (time.time() * 1000 - created) / 60000 if created else 999999
-
-              liquidity = number(
-                  (pair.get("liquidity") or {}).get("usd")
-              )
-              volume = number(
-                  (pair.get("volume") or {}).get("m5")
-              )
-              txns = (pair.get("txns") or {}).get("m5") or {}
-              url = pair.get("url", "Unavailable")
-
-              track_liquidity(
-                  chain, pair_address, liquidity, url
-              )
-
-              alert_pool(
-                  chain, pair_address, token_address,
-                  token.get("name"), token.get("symbol"),
-                  age, liquidity, volume,
-                  txns.get("buys", 0), txns.get("sells", 0), url
-              )
-
-          def scan_gecko(chain):
+          def process_gecko(chain):
               url = (
                   "https://api.geckoterminal.com/api/v2/networks/"
                   + chain + "/new_pools?include=base_token,quote_token"
@@ -371,11 +577,11 @@ jobs:
                   if item.get("type") == "token"
               }
 
-              print(chain, "GeckoTerminal new pools:", len(pools))
+              print(chain, "Gecko pools:", len(pools))
 
-              for pool in pools:
-                  attr = pool.get("attributes", {})
-                  rel = pool.get("relationships", {})
+              for pool_data in pools:
+                  attr = pool_data.get("attributes", {})
+                  rel = pool_data.get("relationships", {})
 
                   created = attr.get("pool_created_at")
                   if not created:
@@ -391,46 +597,66 @@ jobs:
                   except Exception:
                       continue
 
-                  pool_address = attr.get("address")
-                  if not pool_address:
-                      pool_address = pool.get("id", "").split("_", 1)[-1]
+                  pool = attr.get("address") or pool_data.get(
+                      "id", ""
+                  ).split("_", 1)[-1]
 
-                  base_id = (
-                      rel.get("base_token", {}).get("data", {}).get("id")
-                  )
+                  base_id = rel.get("base_token", {}).get(
+                      "data", {}
+                  ).get("id")
+                  quote_id = rel.get("quote_token", {}).get(
+                      "data", {}
+                  ).get("id")
+
                   base = tokens.get(base_id, {})
-                  token_address = (
-                      base_id.split("_", 1)[-1]
-                      if base_id else None
+                  quote = tokens.get(quote_id, {})
+
+                  chosen = choose_token(base, quote)
+
+                  token_id = (
+                      base_id if chosen is base else quote_id
                   )
 
-                  if not token_address or not pool_address:
+                  if not token_id or not pool:
                       continue
 
+                  token = token_id.split("_", 1)[-1]
+
                   liquidity = number(attr.get("reserve_in_usd"))
-                  volume = number(
+                  volume5 = number(
                       (attr.get("volume_usd") or {}).get("m5")
                   )
-                  txns = attr.get("transactions") or {}
-                  m5 = txns.get("m5") or {}
+                  m5 = (attr.get("transactions") or {}).get("m5") or {}
+
+                  pair = dex_token_data(chain, token, pool)
+
+                  if pair:
+                      info = pair.get("info") or {}
+                      print(
+                          chain, "DEX metadata found for", token
+                      )
+                  else:
+                      pair = {}
 
                   pool_url = (
                       "https://www.geckoterminal.com/"
-                      + chain + "/pools/" + pool_address
+                      + chain + "/pools/" + pool
                   )
 
-                  track_liquidity(
-                      chain, pool_address, liquidity, pool_url
+                  warning = track_liquidity(chain, pool, liquidity)
+                  if warning:
+                      send_telegram(warning)
+
+                  screen_candidate(
+                      chain, pool, token,
+                      chosen.get("name") or attr.get("name"),
+                      chosen.get("symbol"),
+                      age, liquidity, volume5,
+                      m5.get("buys", 0), m5.get("sells", 0),
+                      pool_url, pair
                   )
 
-                  alert_pool(
-                      chain, pool_address, token_address,
-                      base.get("name") or attr.get("name"),
-                      base.get("symbol"), age, liquidity, volume,
-                      m5.get("buys", 0), m5.get("sells", 0), pool_url
-                  )
-
-          def scan_dex(chain):
+          def process_dex(chain):
               profiles = get_json(
                   "https://api.dexscreener.com/token-profiles/latest/v1"
               )
@@ -438,18 +664,15 @@ jobs:
                   "https://api.dexscreener.com/token-boosts/latest/v1"
               )
 
-              items = profiles + boosts
-
               addresses = list(dict.fromkeys(
                   item.get("tokenAddress")
-                  for item in items
+                  for item in profiles + boosts
                   if item.get("chainId") == chain
                   and item.get("tokenAddress")
               ))[:25]
 
-              print(chain, "DEX Screener tokens:", len(addresses))
-
               if not addresses:
+                  print(chain, "No profile/boost tokens")
                   return
 
               url = (
@@ -458,23 +681,62 @@ jobs:
               )
 
               pairs = get_json(url)
-              print(chain, "DEX Screener pairs:", len(pairs))
 
               for pair in pairs:
-                  process_pair(chain, pair, addresses)
+                  if pair.get("chainId") != chain:
+                      continue
 
-          print("Starting security-enabled token monitor")
+                  pool = pair.get("pairAddress")
+                  if not pool:
+                      continue
+
+                  base = pair.get("baseToken") or {}
+                  quote = pair.get("quoteToken") or {}
+                  token_data = choose_token(base, quote)
+                  token = token_data.get("address")
+
+                  if not token:
+                      continue
+
+                  created = pair.get("pairCreatedAt") or 0
+                  age = (
+                      (time.time() * 1000 - created) / 60000
+                      if created else 999999
+                  )
+
+                  liquidity = number(
+                      (pair.get("liquidity") or {}).get("usd")
+                  )
+                  volume5 = number(
+                      (pair.get("volume") or {}).get("m5")
+                  )
+                  txns = (pair.get("txns") or {}).get("m5") or {}
+
+                  warning = track_liquidity(chain, pool, liquidity)
+                  if warning:
+                      send_telegram(warning)
+
+                  screen_candidate(
+                      chain, pool, token,
+                      token_data.get("name"),
+                      token_data.get("symbol"),
+                      age, liquidity, volume5,
+                      txns.get("buys", 0), txns.get("sells", 0),
+                      pair.get("url", "Unavailable"), pair
+                  )
+
+          print("Starting upgraded Solana and BSC monitor")
 
           for chain in ["solana", "bsc"]:
               try:
-                  scan_gecko(chain)
+                  process_gecko(chain)
               except Exception as e:
-                  print(chain, "GeckoTerminal error:", str(e))
+                  print(chain, "Gecko scan error:", str(e))
 
               try:
-                  scan_dex(chain)
+                  process_dex(chain)
               except Exception as e:
-                  print(chain, "DEX Screener error:", str(e))
+                  print(chain, "DEX scan error:", str(e))
 
           cutoff = int(time.time()) - 14 * 86400
           seen = {
@@ -488,7 +750,7 @@ jobs:
           with open(".cache/liquidity.json", "w") as f:
               json.dump(liquidity_history, f)
 
-          print("Security-enabled monitoring scan completed")
+          print("Upgraded monitoring scan completed")
           PY
 
       - name: Save scanner memory
