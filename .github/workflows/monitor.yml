@@ -265,6 +265,176 @@ jobs:
 
               return findings, warnings, critical
 
+          def bsc_checks(address, pool_address):
+              findings = []
+              warnings = 0
+              critical = False
+
+              params = urllib.parse.urlencode({
+                  "address": address,
+                  "chainID": 56,
+                  "pair": pool_address
+              })
+
+              # Honeypot.is security check
+              try:
+                  data = get_json(
+                      "https://api.honeypot.is/v2/IsHoneypot?" + params
+                  )
+
+                  result = data.get("honeypotResult") or {}
+                  simulation = data.get("simulationResult") or {}
+
+                  if result.get("isHoneypot") is True:
+                      findings.append("HONEYPOT DETECTED")
+                      critical = True
+                  elif result.get("isHoneypot") is False:
+                      findings.append("Honeypot: Not detected")
+                  else:
+                      findings.append("Honeypot: UNKNOWN")
+
+                  if simulation:
+                      buy_tax = number(simulation.get("buyTax"))
+                      sell_tax = number(simulation.get("sellTax"))
+
+                      findings.append(
+                          "Simulated buy/sell tax: "
+                          + str(round(buy_tax, 2)) + "% / "
+                          + str(round(sell_tax, 2)) + "%"
+                      )
+
+                      if buy_tax > 10 or sell_tax > 10:
+                          warnings += 1
+                  else:
+                      findings.append("Tax simulation: UNKNOWN")
+
+              except Exception:
+                  findings.append("Honeypot check unavailable")
+
+              # GoPlus security and holder check
+              try:
+                  headers = {}
+                  access_token = os.environ.get(
+                      "GOPLUS_TOKEN", ""
+                  ).strip()
+
+                  if access_token:
+                      headers["Authorization"] = "Bearer " + access_token
+
+                  url = (
+                      "https://api.gopluslabs.io/api/v1/token_security/56?"
+                      + urllib.parse.urlencode({
+                          "contract_addresses": address.lower()
+                      })
+                  )
+
+                  data = get_json(url, headers)
+
+                  # Diagnostic information: no credentials are printed
+                  print("GoPlus response code:", data.get("code"))
+                  print("GoPlus response message:", data.get("message"))
+
+                  result = data.get("result") or {}
+
+                  item = next(
+                      (
+                          value for key, value in result.items()
+                          if key.lower() == address.lower()
+                      ),
+                      {}
+                  )
+
+                  print("GoPlus returned fields:", list(item.keys())[:30])
+
+                  if str(data.get("code")) != "1" or not item:
+                      findings.append("GoPlus: UNKNOWN")
+                      print("GoPlus token data unavailable")
+
+                  else:
+                      flags = {
+                          "is_honeypot": "Honeypot flag",
+                          "cannot_buy": "Cannot buy",
+                          "cannot_sell_all": "Cannot sell all",
+                          "is_mintable": "Minting enabled",
+                          "hidden_owner": "Hidden owner",
+                          "can_take_back_ownership": "Ownership can be reclaimed",
+                          "owner_change_balance": "Owner can change balances",
+                          "transfer_pausable": "Transfers can be paused",
+                          "is_blacklisted": "Blacklist function",
+                          "slippage_modifiable": "Tax can be modified"
+                      }
+
+                      flagged = [
+                          label for key, label in flags.items()
+                          if str(item.get(key, "0")) == "1"
+                      ]
+
+                      if flagged:
+                          findings.append(
+                              "GoPlus flags: " + ", ".join(flagged)
+                          )
+                          warnings += len(flagged)
+
+                          if (
+                              "Honeypot flag" in flagged
+                              or "Cannot sell all" in flagged
+                              or "Cannot buy" in flagged
+                          ):
+                              critical = True
+                      else:
+                          findings.append("GoPlus flags: None reported")
+
+                      # Top 10 holder concentration
+                      holders = item.get("holders")
+
+                      print(
+                          "GoPlus holders type:",
+                          type(holders).__name__
+                      )
+                      print(
+                          "GoPlus holder count:",
+                          len(holders) if isinstance(holders, list) else 0
+                      )
+
+                      if isinstance(holders, list) and holders:
+                          top10 = sum(
+                              number(holder.get("percent"))
+                              for holder in holders[:10]
+                              if isinstance(holder, dict)
+                          ) * 100
+
+                          findings.append(
+                              "Top 10 holder concentration: "
+                              + str(round(top10, 2)) + "%"
+                          )
+
+                          if top10 > 30:
+                              findings.append(
+                                  "WARNING: Top 10 exceed 30%"
+                              )
+                              warnings += 1
+
+                      else:
+                          findings.append("Top 10 holders: UNKNOWN")
+                          print(
+                              "GoPlus holder data missing. "
+                              "Check API response fields and token indexing."
+                          )
+
+                      findings.append(
+                          "GoPlus buy/sell tax: "
+                          + str(round(number(item.get("buy_tax")) * 100, 2))
+                          + "% / "
+                          + str(round(number(item.get("sell_tax")) * 100, 2))
+                          + "%"
+                      )
+
+              except Exception as e:
+                  findings.append("GoPlus unavailable: " + str(e)[:90])
+                  print("GoPlus diagnostic error:", str(e)[:200])
+
+              return findings, warnings, critical
+
           def solana_checks(address):
               findings = []
               warnings = 0
